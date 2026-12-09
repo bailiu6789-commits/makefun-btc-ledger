@@ -1,18 +1,17 @@
-// Adaptive Multi-Horizon Breakout, Efficiency-Ratio & Drawdown-Budgeted Strategy (v4)
+// Adaptive Cross-Sectional Leader, Multi-Horizon Breakout & Drawdown-Throttled Strategy (v2)
 // Protocol: agent-fun/btc-ledger/v1 (stdin/stdout JSON lines, lockstep, deterministic)
 //
-// Quantitative architecture:
+// Quantitative architecture for unseen live-forward 15m alt/BTC candles (0.3% fee/leg):
 // 1. Exact BigInt internal ledger mirror (zero rejected orders, exact holdings E & live drawdown).
-// 2. Entry filter: 36-bar (9h) Donchian breakout + multi-horizon EMA alignment (3h > 6h > 12h)
-//    + rising 12h EMA + Kaufman Efficiency Ratio (ER24/ER32) + fee-hurdle momentum confirmation.
-//    Separates genuine multi-hour trends from 15m noise, choppy whipsaws, and bear bounces.
-// 3. Asymmetric drawdown-budgeted risk management:
-//    - Tight initial hard stop (vol-scaled 1.2%-1.9%) caps failed-breakout portfolio loss to ~0.5%.
-//    - Breakeven ratchet once unrealized gain >= 2.0% prevents winners from turning into losers.
-//    - Volatility-scaled trailing stop once in profit rides sustained trends without noise shakeouts.
-//    - Crash-bar shock exit & portfolio drawdown brake.
-// 4. Inverse-volatility initial sizing + profit-cushioned pyramiding into confirmed leaders.
-// 5. Minimum-bar guarantee: if 0 trades filled by step 282, execute a single 20% probe.
+// 2. Cross-sectional relative strength ranking across observed assets (vol-normalized 8h momentum)
+//    with a breadth-adaptive exposure cap: concentrates in top 1-2 leaders (<=62% deployed) in
+//    narrow/choppy regimes, while allowing full participation (<=92%) in broad 3-asset alt rallies.
+// 3. Fee-clearing multi-horizon breakout filter: 36-bar (9h) Donchian breakout + EMA(12)>EMA(24)>EMA(48)
+//    + rising 12h EMA + Kaufman Efficiency Ratio (ER24/ER32) + >3x round-trip fee hurdle.
+// 4. Continuous drawdown throttle smoothly reduces initial position sizing as live drawdown rises.
+// 5. Asymmetric exits: vol-scaled hard stop (1.2%-1.9%), 6h underwater stagnation exit, breakeven
+//    ratchet once in profit, vol-scaled trailing stop, crash-bar shock exit, and portfolio brake.
+// 6. Minimal-drag min_trades guardrail near window end (step 285-286) only if 0 trades have filled.
 
 const SCALE = 1_000_000_000_000n;
 const FEE_NUM = 9970n;
@@ -32,16 +31,17 @@ interface AssetState {
   qty: bigint;
   latestClose: bigint;
   closes: number[];
-  emaFast: number;   // 12 bars (3h)
-  emaMed: number;    // 24 bars (6h)
-  emaSlow: number;   // 48 bars (12h)
+  emaFast: number;     // 12 bars (3h)
+  emaMed: number;      // 24 bars (6h)
+  emaSlow: number;     // 48 bars (12h)
   prevEmaSlow: number;
-  vol: number;       // EWMA 15m log-return std
+  vol: number;         // EWMA 15m log-return std
   entryPrice: number;
   highWater: number;
   barsHeld: number;
   cooldownUntilStep: number;
   pyramided: boolean;
+  rsScore: number;     // vol-normalized 8h momentum for cross-sectional ranking
 }
 
 const assets = new Map<string, AssetState>();
@@ -74,6 +74,7 @@ function getOrCreateAsset(name: string): AssetState {
       barsHeld: 0,
       cooldownUntilStep: 0,
       pyramided: false,
+      rsScore: 0,
     };
     assets.set(name, st);
   }
@@ -88,6 +89,24 @@ function estimateTotalHoldings(): bigint {
     }
   }
   return e;
+}
+
+function estimateDeployedFraction(): number {
+  const E = estimateTotalHoldings();
+  if (E <= 0n) return 0;
+  let deployed = 0n;
+  for (const st of assets.values()) {
+    if (st.qty > 0n && st.latestClose > 0n) {
+      deployed += valueOf(st.qty, st.latestClose);
+    }
+  }
+  for (const ord of prevStepPending) {
+    if (ord.side === 'buy') deployed += ord.spend;
+  }
+  for (const ord of currStepPending) {
+    if (ord.side === 'buy') deployed += ord.spend;
+  }
+  return Number(deployed) / Number(E);
 }
 
 function reservedBtc(): bigint {
@@ -107,7 +126,7 @@ function clamp(x: number, lo: number, hi: number): number {
 
 function efficiencyRatio(closes: number[], lookback: number): number {
   const n = closes.length;
-  if (n < lookback + 1) return 0;
+  if (n < lookback + 1 || lookback <= 0) return 0;
   const net = Math.abs(closes[n - 1] - closes[n - 1 - lookback]);
   let path = 0;
   for (let i = n - lookback; i < n; i++) {
@@ -274,9 +293,10 @@ function decide(line: string): object {
     st.emaMed = aMed * closeNum + (1 - aMed) * st.emaMed;
     st.emaSlow = aSlow * closeNum + (1 - aSlow) * st.emaSlow;
 
-    const r1 = Math.log(closeNum / prevClose);
+    const r1 = prevClose > 0 ? Math.log(closeNum / prevClose) : 0;
     const aVol = 2 / (20 + 1);
-    st.vol = clamp(Math.sqrt(aVol * r1 * r1 + (1 - aVol) * st.vol * st.vol), 0.0020, 0.025);
+    const vSq = aVol * r1 * r1 + (1 - aVol) * st.vol * st.vol;
+    st.vol = Number.isFinite(vSq) ? clamp(Math.sqrt(vSq), 0.0020, 0.025) : 0.0035;
   }
 
   if (st.qty > 0n) {
@@ -293,24 +313,29 @@ function decide(line: string): object {
   const ret32 = n >= 33 ? closeNum / st.closes[n - 33] - 1 : closeNum / st.closes[0] - 1;
   const er24 = efficiencyRatio(st.closes, Math.min(24, n - 1));
   const er32 = efficiencyRatio(st.closes, Math.min(32, n - 1));
+  st.rsScore = st.vol > 0 ? ret32 / (st.vol * Math.sqrt(32)) : 0;
 
-  // Cross-sectional breadth: count assets in confirmed 12h uptrend
+  // Cross-sectional breadth & relative strength rank (1 = strongest risk-adjusted leader)
   let bullishCount = 0;
-  for (const s of assets.values()) {
+  let strongerCount = 0;
+  for (const [name, s] of assets.entries()) {
     if (s.closes.length >= 20 && s.closes[s.closes.length - 1] > s.emaSlow && s.emaFast > s.emaSlow) {
       bullishCount++;
     }
+    if (name !== asset && s.rsScore > st.rsScore) {
+      strongerCount++;
+    }
   }
+  const rsRank = strongerCount + 1;
 
   // =========================================================================
-  // 1. EXIT LOGIC (asymmetric drawdown protection + breakeven ratchet)
+  // 1. EXIT LOGIC (asymmetric protection + underwater stagnation + ratchet)
   // =========================================================================
   if (st.qty > 0n) {
     const unrealPnl = st.entryPrice > 0 ? closeNum / st.entryPrice - 1 : 0;
     const peakGain = st.entryPrice > 0 ? st.highWater / st.entryPrice - 1 : 0;
     const dropFromHigh = st.highWater > 0 ? 1 - closeNum / st.highWater : 0;
 
-    // Tight initial hard stop caps failed-breakout portfolio drawdown; breakeven ratchet protects winners
     const hardStop = clamp(3.6 * st.vol, 0.012, 0.019);
     const hitHardStop = unrealPnl <= -hardStop;
     const hitBreakevenRatchet = peakGain >= 0.020 && unrealPnl <= 0.002;
@@ -318,30 +343,40 @@ function decide(line: string): object {
     const hitTrailStop = st.barsHeld >= 6 && peakGain >= 0.026 && dropFromHigh >= trailStop;
     const crashBar = clamp(4.0 * st.vol, 0.015, 0.030);
     const hitCrash = barRet <= -crashBar && closeNum < st.emaMed;
+    const hitStagnation = st.barsHeld >= 24 && peakGain < 0.010 && unrealPnl < 0;
     const hitStructuralBreak =
       st.barsHeld >= 10 &&
       st.emaFast < st.emaMed &&
       closeNum < st.emaSlow &&
       ret16 < -0.010;
-    const hitPortfolioBrake = liveDD >= 0.024 && unrealPnl < 0;
+    const hitPortfolioBrake = liveDD >= 0.022 && unrealPnl < 0;
 
-    if (hitHardStop || hitBreakevenRatchet || hitTrailStop || hitCrash || hitStructuralBreak || hitPortfolioBrake) {
-      st.cooldownUntilStep = stepCount + (hitHardStop || hitCrash ? 16 : 8);
+    if (
+      hitHardStop ||
+      hitBreakevenRatchet ||
+      hitTrailStop ||
+      hitCrash ||
+      hitStagnation ||
+      hitStructuralBreak ||
+      hitPortfolioBrake
+    ) {
+      st.cooldownUntilStep = stepCount + (hitHardStop || hitCrash ? 18 : 10);
       return issueSell(asset, ts, 100);
     }
 
-    // Profit-cushioned pyramid into a confirmed multi-hour winner
+    // Profit-cushioned pyramid into a confirmed multi-hour leader
     if (
       !st.pyramided &&
-      stepCount <= 250 &&
-      liveDD < 0.010 &&
-      unrealPnl >= 0.022 &&
+      stepCount <= 248 &&
+      liveDD < 0.008 &&
+      unrealPnl >= 0.024 &&
       closeNum > st.emaFast &&
       st.emaFast > st.emaMed &&
       st.emaMed > st.emaSlow &&
-      Math.max(er24, er32) >= 0.34
+      rsRank <= 2 &&
+      Math.max(er24, er32) >= 0.36
     ) {
-      const addPct = bullishCount === 1 ? 28 : 22;
+      const addPct = bullishCount === 1 ? 26 : 22;
       return issueBuy(asset, ts, addPct);
     }
 
@@ -349,23 +384,35 @@ function decide(line: string): object {
   }
 
   // =========================================================================
-  // 2. MINIMUM BAR FALLBACK (only if 0 trades filled near end of window)
+  // 2. MINIMAL-DRAG MINIMUM BAR GUARDRAIL (only if 0 trades filled near end)
   // =========================================================================
   const hasAnyPendingBuy =
     prevStepPending.some(o => o.side === 'buy') || currStepPending.some(o => o.side === 'buy');
-  if (filledTrades === 0 && !hasAnyPendingBuy && stepCount >= 282 && stepCount <= 286) {
-    if (barRet >= 0 || stepCount >= 285) {
+  if (filledTrades === 0 && !hasAnyPendingBuy && stepCount >= 285 && stepCount <= 286) {
+    if (rsRank === 1 || stepCount >= 286) {
       return issueBuy(asset, ts, 20);
     }
   }
 
   // =========================================================================
-  // 3. ENTRY LOGIC (36-bar breakout + rising slow EMA + efficiency ratio)
+  // 3. ENTRY LOGIC (>3x round-trip fee hurdle + breadth-adaptive leader cap)
   // =========================================================================
-  if (n < 24 || stepCount < st.cooldownUntilStep || stepCount > 265) {
+  if (n < 24 || stepCount < st.cooldownUntilStep || stepCount > 262) {
     return HOLD;
   }
-  if (liveDD >= 0.016) {
+  if (liveDD >= 0.014) {
+    return HOLD;
+  }
+
+  // Breadth-adaptive exposure & cross-sectional leader filter:
+  // Narrow/choppy market -> concentrate in top 1-2 leaders (<=62% deployed)
+  // Broad 3-asset alt rally with clean equity -> allow full participation (<=92%)
+  const broadRally = bullishCount >= 3 && liveDD < 0.008;
+  const maxDeployed = broadRally ? 0.92 : 0.62;
+  if (estimateDeployedFraction() >= maxDeployed) {
+    return HOLD;
+  }
+  if (!broadRally && rsRank > (liveDD > 0.004 ? 1 : 2)) {
     return HOLD;
   }
 
@@ -375,9 +422,10 @@ function decide(line: string): object {
   const atBreakout = closeNum >= hi36 * 0.996;
   const erBest = Math.max(er24, er32);
 
-  // Narrow breadth (1 asset) requires slightly higher efficiency & 8h return than broad alt rally
-  const minER = bullishCount >= 2 ? 0.34 : 0.38;
-  const minRet32 = bullishCount >= 2 ? 0.016 : 0.020;
+  // Strict >3x round-trip fee hurdle (0.6% RT -> require >=1.8% 8h move) & high efficiency ratio
+  const minER = bullishCount >= 2 ? 0.36 : 0.42;
+  const minRet32 = Math.max(bullishCount >= 2 ? 0.018 : 0.022, 4.8 * st.vol);
+  const minRet16 = Math.max(0.012, 3.0 * st.vol);
 
   const bullishStructure =
     closeNum > st.emaFast &&
@@ -386,20 +434,21 @@ function decide(line: string): object {
     st.emaSlow > st.prevEmaSlow;
 
   const clearsHurdle =
-    emaSpread > Math.max(0.006, 1.8 * st.vol) &&
-    ret16 > 0.012 &&
+    emaSpread > Math.max(0.007, 2.0 * st.vol) &&
+    ret16 > minRet16 &&
     ret32 > minRet32 &&
     erBest >= minER &&
     atBreakout;
 
   const notSpike =
-    barRet < Math.max(0.015, 3.5 * st.vol) &&
-    distAboveFast < Math.max(0.022, 4.5 * st.vol);
+    barRet < Math.max(0.014, 3.3 * st.vol) &&
+    distAboveFast < Math.max(0.020, 4.2 * st.vol);
 
   if (bullishStructure && clearsHurdle && notSpike) {
-    const invVol = clamp(0.0035 / st.vol, 0.72, 1.22);
-    const erBoost = clamp(0.85 + 0.45 * erBest, 0.95, 1.20);
-    const targetPct = clamp(Math.round(30 * invVol * erBoost), 24, 38);
+    const invVol = clamp(0.0034 / st.vol, 0.72, 1.20);
+    const erBoost = clamp(0.85 + 0.40 * erBest, 0.95, 1.18);
+    const ddThrottle = clamp(1 - liveDD / 0.020, 0.65, 1.0);
+    const targetPct = clamp(Math.round(28 * invVol * erBoost * ddThrottle), 22, 36);
     return issueBuy(asset, ts, targetPct);
   }
 
